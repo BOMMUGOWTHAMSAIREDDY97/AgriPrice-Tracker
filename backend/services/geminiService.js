@@ -195,6 +195,17 @@ Keep the tone encouraging, professional, and directly useful for farmers.`;
     }
   }
 
+  classifyErrorReason(err) {
+    const msg = String(err?.message || '');
+    if (msg.includes('not configured')) return 'missing_api_key';
+    if (msg.includes('400') || msg.includes('API_KEY_INVALID') || msg.includes('401') || msg.includes('403')) return 'invalid_or_restricted_api_key';
+    if (msg.includes('429') || msg.includes('quota') || msg.includes('RESOURCE_EXHAUSTED')) return 'quota_exceeded';
+    if (msg.includes('404')) return 'model_not_found';
+    if (msg.includes('503')) return 'model_overloaded';
+    if (msg.includes('timed out')) return 'timeout';
+    return 'api_unavailable';
+  }
+
   buildChatFallback({ message = '', context = {}, comparison = null, isQuotaError = false }) {
     const q = String(message || '').toLowerCase();
     const commodity = context.commodity || 'selected crop';
@@ -209,41 +220,55 @@ Keep the tone encouraging, professional, and directly useful for farmers.`;
       ? 'Live AI quota reached; using local market data. '
       : '';
 
-    const otherMarkets = (comparison?.markets || []).filter(
+    const allMarkets = comparison?.markets || [];
+    const otherMarkets = allMarkets.filter(
       m => m.market && m.market.toLowerCase() !== market.toLowerCase()
     );
-    const sameStateMarkets = context.state
-      ? otherMarkets.filter(m => m.state && m.state.toLowerCase() === String(context.state).toLowerCase())
+    const matchedQueryState = allMarkets.find(
+      m => m.state && q.includes(m.state.toLowerCase())
+    )?.state;
+    const targetState = matchedQueryState || context.state;
+    const stateMarkets = targetState
+      ? otherMarkets.filter(m => m.state && m.state.toLowerCase() === String(targetState).toLowerCase())
       : [];
-    const rankedAlternatives = sameStateMarkets.length > 0 ? sameStateMarkets : otherMarkets;
+    const rankedAlternatives = stateMarkets.length > 0 ? stateMarkets : otherMarkets;
     const topAlt = rankedAlternatives[0];
     const secondAlt = rankedAlternatives[1];
 
     // 1. Storage / preservation / quality question (check before generic words like "best")
-    if (/\b(stor\w*|cold|shelf|spoil\w*|fresh|grade|keep|moisture)\b|स्टोर|भंडार|నిల్వ|சேமி|સ્ટોર|साठव/.test(q)) {
+    if (/\b(stor\w*|cold|shelf|spoil\w*|fresh|grade|keep|moisture|rot\w*)\b|स्टोर|भंडार|నిల్వ|சேமி|સ્ટોર|साठव/.test(q)) {
       const isPerishable = /tomato|onion|potato|banana|cauliflower|brinjal|cabbage|okra|chilli|vegetable|fruit/i.test(commodity);
       return isPerishable
         ? `${prefix}For ${commodity}, sort out bruised or over-ripe pieces before transport, pack in ventilated crates/leno bags, keep out of direct sun, and avoid stacking too high so you can hold cleanly toward ₹${context.forecastPrice || 'target'}/quintal.`
         : `${prefix}For ${commodity}, dry the produce to safe moisture levels, clean out debris, use dry elevated pallets away from damp walls, and monitor pest activity before selling at ${market}.`;
     }
 
-    // 2. Mandi comparison / best market question
-    if (/\b(mandi|market|where|better|compare|arbitrage)\b|which.*best|मंडी|మండి|சந்தை|મંડી/.test(q)) {
+    // 2. Transport / profit / arbitrage margin question
+    if (/\b(transport\w*|freight|truck|logistics|profit\w*|margin|net|expense)\b/.test(q)) {
+      const spreadNote = topAlt && hasPrices
+        ? ` Top alternative ${topAlt.market} (${topAlt.state}) is ₹${topAlt.current_price}/quintal vs ₹${currentPrice}/quintal in ${market} (gross spread ₹${(topAlt.current_price - currentPrice).toFixed(0)}/quintal).`
+        : '';
+      return `${prefix}For ${commodity} from ${market}, subtract per-quintal freight, loading/unloading, mandi cess, and transit weight loss before choosing an outstation market.${spreadNote}`;
+    }
+
+    // 3. Mandi comparison / best market question
+    if (/\b(mandi\w*|market\w*|where|better|compare\w*|arbitrage)\b|which.*best|मंडी|మండి|சந்தை|મંડી/.test(q)) {
       if (topAlt) {
         const spread = hasPrices ? topAlt.current_price - currentPrice : null;
+        const stateLabel = matchedQueryState ? ` in ${matchedQueryState}` : targetState ? ` in ${targetState}` : '';
         const altSummary = secondAlt
           ? `${topAlt.market} (${topAlt.state}) at ₹${topAlt.current_price}/quintal and ${secondAlt.market} (${secondAlt.state}) at ₹${secondAlt.current_price}/quintal`
           : `${topAlt.market} (${topAlt.state}) at ₹${topAlt.current_price}/quintal`;
         if (spread !== null && spread > 0) {
-          return `${prefix}For ${commodity}, ${altSummary} currently quote higher than ${market} (₹${currentPrice}/quintal) — up to +₹${spread.toFixed(0)}/quintal gross spread. Check transport cost per quintal before moving stock.`;
+          return `${prefix}For ${commodity}${stateLabel}, ${altSummary} currently quote higher than ${market} (₹${currentPrice}/quintal) — up to +₹${spread.toFixed(0)}/quintal gross spread. Check transport cost per quintal before moving stock.`;
         }
-        return `${prefix}${market} (₹${currentPrice || context.currentPrice}/quintal) is already competitive compared with ${altSummary} (all-mandi avg ₹${comparison.average_price}/quintal). Selling locally saves freight.`;
+        return `${prefix}${market} (₹${currentPrice || context.currentPrice}/quintal) is already competitive compared with ${altSummary}${stateLabel} (all-mandi avg ₹${comparison.average_price}/quintal). Selling locally saves freight.`;
       }
       return `${prefix}Compare ${market} (₹${context.currentPrice || 'N/A'}/quintal) against nearby mandis in the Market Comparison tab and verify net realization after transport costs.`;
     }
 
-    // 3. Sell vs Hold timing question
-    if (/\b(sell|hold|wait|now|when|timing)\b|बेच|रुक|అమ్మా|ఆగా|விற்க|વેચ|थांबा/.test(q)) {
+    // 4. Sell vs Hold timing question
+    if (/\b(sell\w*|hold\w*|wait\w*|now|when|timing)\b|बेच|रुक|అమ్మా|ఆగా|விற்க|વેચ|थांबा/.test(q)) {
       if (hasPrices) {
         if (Number(pct) >= 3) {
           return `${prefix}For ${commodity} in ${market}, the 7-day forecast (₹${forecastPrice}/quintal) is +${pct}% above today's ₹${currentPrice}/quintal. Consider holding if storage quality is good, or sell 30–40% now and hold the rest for the target.`;
@@ -256,15 +281,15 @@ Keep the tone encouraging, professional, and directly useful for farmers.`;
       return `${prefix}For ${commodity} in ${market}, balance immediate cash needs and crop shelf life against the ₹${context.forecastPrice}/quintal target by selling in phased batches.`;
     }
 
-    // 4. Price / forecast / trend question
-    if (/\b(price|rate|forecast|target|trend|cost)\b|भाव|कीमत|ధర|விலை|ભાવ/.test(q)) {
+    // 5. Price / forecast / trend question
+    if (/\b(price\w*|rate\w*|forecast\w*|target|trend\w*|cost)\b|भाव|कीमत|ధర|விலை|ભાવ/.test(q)) {
       const avgNote = comparison?.average_price ? ` Across ${comparison.total_markets_compared} tracked mandis, the average is ₹${comparison.average_price}/quintal.` : '';
       return `${prefix}${commodity} in ${market} is currently at ₹${context.currentPrice || 'N/A'}/quintal with a 7-day forecast of ₹${context.forecastPrice || 'N/A'}/quintal (${hasPrices && Number(pct) >= 0 ? '+' : ''}${pct ?? '0'}%).${avgNote}`;
     }
 
-    // 5. General fallback referencing the user's question
-    const highestNote = topAlt ? ` Top alternative mandi: ${topAlt.market} at ₹${topAlt.current_price}/quintal.` : '';
-    return `${prefix}Regarding "${message.trim()}" for ${commodity} in ${market}: modal price is ₹${context.currentPrice || 'N/A'}/quintal vs 7-day target ₹${context.forecastPrice || 'N/A'}/quintal.${highestNote} Ask about selling timing, better mandis, or storage for specific guidance.`;
+    // 6. General fallback referencing the user's question
+    const highestNote = topAlt ? ` Top ${targetState || 'comparison'} mandi: ${topAlt.market} (${topAlt.state}) at ₹${topAlt.current_price}/quintal.` : '';
+    return `${prefix}Regarding "${message.trim()}" for ${commodity} in ${market}: modal price is ₹${context.currentPrice || 'N/A'}/quintal vs 7-day target ₹${context.forecastPrice || 'N/A'}/quintal.${highestNote} Ask about selling timing, better mandis, transport profit, or storage for specific guidance.`;
   }
 
   async chat({ message, context = {}, language = 'English', history = [] }) {
@@ -286,9 +311,13 @@ Keep the tone encouraging, professional, and directly useful for farmers.`;
 
     const comparison = await this.getCommodityComparison(commodity);
     const allMarkets = comparison?.markets || [];
-    const sameStateMandis = context.state
+    const matchedMarketEntry = allMarkets.find(
+      m => m.market && m.market.toLowerCase() === market.toLowerCase()
+    );
+    const resolvedState = context.state || matchedMarketEntry?.state || '';
+    const sameStateMandis = resolvedState
       ? allMarkets
-          .filter(m => m.state && m.state.toLowerCase() === String(context.state).toLowerCase())
+          .filter(m => m.state && m.state.toLowerCase() === String(resolvedState).toLowerCase())
           .slice(0, 4)
       : [];
     const topMandisText = allMarkets
@@ -308,11 +337,11 @@ Keep the tone encouraging, professional, and directly useful for farmers.`;
 You help Indian farmers, agri-traders, and market aggregators make data-backed buying, selling, and holding decisions across Indian APMC mandis.
 Current active user context:
 - Selected Commodity: ${commodity}
-- Selected Mandi: ${market}${context.state ? ` (${context.state})` : ''}
+- Selected Mandi: ${market}${resolvedState ? ` (${resolvedState})` : ''}
 - Current Modal Price: ₹${currentPrice}/quintal
 - ${horizon}-Day Target: ₹${forecastPrice}/quintal${expectedChange !== '' ? ` (${Number(expectedChange) >= 0 ? '+' : ''}${expectedChange}%)` : ''}
 ${action ? `- Model Recommendation: ${action}` : ''}
-${sameStateMandisText ? `- Top Mandis in ${context.state} for ${commodity}: ${sameStateMandisText}` : ''}
+${sameStateMandisText ? `- Top Mandis in ${resolvedState} for ${commodity}: ${sameStateMandisText}` : ''}
 ${topMandisText ? `- Top National Mandis for ${commodity}: ${topMandisText}` : ''}
 ${comparison?.average_price ? `- All-Mandi Average Price: ₹${comparison.average_price}/quintal` : ''}
 
@@ -339,9 +368,10 @@ Instructions:
 
       return {
         status: 'fallback',
+        fallback_reason: this.classifyErrorReason(err),
         reply: this.buildChatFallback({
           message,
-          context: { ...context, commodity, market, currentPrice, forecastPrice },
+          context: { ...context, commodity, market, state: resolvedState, currentPrice, forecastPrice },
           comparison,
           isQuotaError
         })
