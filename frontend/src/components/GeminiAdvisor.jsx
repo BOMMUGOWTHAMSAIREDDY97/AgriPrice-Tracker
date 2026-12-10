@@ -63,6 +63,16 @@ const SUPPORTED_LANGUAGES = [
   }
 ];
 
+const CHAT_FALLBACK_NOTICES = {
+  missing_api_key: 'Gemini is not configured. Add GEMINI_API_KEY to backend/.env and restart the backend.',
+  invalid_or_restricted_api_key: 'Gemini rejected the API key. Check the key and its Generative Language API access.',
+  quota_exceeded: 'Gemini quota or rate limit was reached. Check the project quota and billing.',
+  model_not_found: 'The configured Gemini model was not found. Check GEMINI_MODEL in backend/.env.',
+  model_overloaded: 'Gemini is currently overloaded. This is limited offline guidance.',
+  timeout: 'Gemini did not respond before the timeout. This is limited offline guidance.',
+  api_unavailable: 'Gemini could not be reached. This is limited offline guidance.'
+};
+
 export default function GeminiAdvisor({
   commodity = 'Tomato',
   market = 'Rajkot(Veg.Sub Yard)',
@@ -259,7 +269,16 @@ export default function GeminiAdvisor({
         language: selectedLanguage,
         history: recentHistory
       });
-      setChatMessages(prev => [...prev, { sender: 'ai', text: res.reply || 'Analysis completed.' }]);
+      const notice = res.status === 'fallback'
+        ? CHAT_FALLBACK_NOTICES[res.fallback_reason] || CHAT_FALLBACK_NOTICES.api_unavailable
+        : res.status === 'error'
+          ? 'Mandi AI could not complete this request. Check the backend logs for the error.'
+          : null;
+      setChatMessages(prev => [...prev, {
+        sender: 'ai',
+        text: res.reply || 'Analysis completed.',
+        notice
+      }]);
     } catch {
       setChatMessages(prev => [...prev, { sender: 'ai', text: 'Error connecting to Gemini. Please try again.' }]);
     } finally {
@@ -449,6 +468,11 @@ export default function GeminiAdvisor({
                     ? 'bg-emerald-600 text-white font-medium ml-auto'
                     : 'bg-slate-800/95 text-slate-100 border border-slate-700/60 whitespace-pre-line leading-relaxed'
                 }`}>
+                  {msg.notice && (
+                    <p className="mb-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[10px] leading-relaxed text-amber-200">
+                      Offline rule-based reply: {msg.notice}
+                    </p>
+                  )}
                   {msg.text}
                   {msg.sender === 'ai' && (
                     <button
