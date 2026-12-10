@@ -1,10 +1,15 @@
 require('dotenv').config();
+const dataService = require('./dataService');
 
 class GeminiService {
   constructor() {
     this.apiKey = process.env.GEMINI_API_KEY || '';
-    this.model = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
-    this.fallbackModel = process.env.GEMINI_FALLBACK_MODEL || 'gemini-flash-latest';
+    this.model = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+    this.fallbackModels = [
+      this.model,
+      process.env.GEMINI_FALLBACK_MODEL || 'gemini-3.5-flash',
+      'gemini-flash-latest'
+    ].filter((m, idx, arr) => m && arr.indexOf(m) === idx);
     this.cache = new Map();
     this.cacheTTL = 30 * 60 * 1000; // 30 min cache (conserve quota)
   }
@@ -13,22 +18,20 @@ class GeminiService {
     return new Promise(resolve => setTimeout(resolve, ms));
   }
 
-  async callGemini(prompt, systemInstruction = '', retries = 3) {
+  async callGemini(prompt, systemInstruction = '', retries = 2, history = []) {
     if (!this.apiKey) {
       throw new Error('Gemini API key is not configured.');
     }
 
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${this.model}:generateContent?key=${this.apiKey}`;
-    
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 22000);
+
     const contents = [];
-    if (systemInstruction) {
+    for (const turn of history) {
+      if (!turn || !turn.text) continue;
       contents.push({
-        role: 'user',
-        parts: [{ text: `[System Context/Instruction: ${systemInstruction}]` }]
-      });
-      contents.push({
-        role: 'model',
-        parts: [{ text: 'Understood. I will act according to this context and language.' }]
+        role: turn.sender === 'user' ? 'user' : 'model',
+        parts: [{ text: String(turn.text) }]
       });
     }
     contents.push({
@@ -36,61 +39,74 @@ class GeminiService {
       parts: [{ text: prompt }]
     });
 
-    // Try primary model, then fallback model if 503
-    const modelsToTry = [this.model];
-    if (this.fallbackModel && this.fallbackModel !== this.model) {
-      modelsToTry.push(this.fallbackModel);
+    const payload = { contents };
+    if (systemInstruction) {
+      payload.systemInstruction = {
+        parts: [{ text: systemInstruction }]
+      };
     }
 
-    for (const modelName of modelsToTry) {
-      const modelUrl = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${this.apiKey}`;
-      for (let attempt = 1; attempt <= retries; attempt++) {
-        const response = await fetch(modelUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ contents })
-        });
+    let lastError = null;
 
-        // On 503 (high demand), try next model after last attempt
-        if (response.status === 503) {
-          if (attempt < retries) {
-            const backoffMs = attempt * 1500;
-            console.warn(`Gemini model ${modelName} overloaded (503). Retrying in ${backoffMs}ms (attempt ${attempt}/${retries})...`);
+    try {
+      for (const modelName of this.fallbackModels) {
+        const modelUrl = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${this.apiKey}`;
+        for (let attempt = 1; attempt <= retries; attempt++) {
+          const response = await fetch(modelUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+            signal: controller.signal
+          });
+
+          if ((response.status === 429 || response.status === 503) && attempt < retries) {
+            const backoffMs = 800;
+            console.warn(`Gemini model ${modelName} rate-limited/overloaded (${response.status}). Retrying in ${backoffMs}ms (attempt ${attempt}/${retries})...`);
             await this.sleep(backoffMs);
+            if (controller.signal.aborted) {
+              throw new Error('Gemini request timed out after 22 seconds.');
+            }
             continue;
-          } else {
-            console.warn(`Gemini model ${modelName} unavailable. Trying fallback...`);
-            break; // move to next model
           }
-        }
 
-        // Retry on rate-limit
-        if (response.status === 429 && attempt < retries) {
-          const backoffMs = attempt * 1500;
-          console.warn(`Gemini API rate-limited (429). Retrying in ${backoffMs}ms (attempt ${attempt}/${retries})...`);
-          await this.sleep(backoffMs);
-          continue;
-        }
-
-        if (!response.ok) {
-          const errText = await response.text();
-          throw new Error(`Gemini API Error (${response.status}): ${errText}`);
-        }
-
-        const data = await response.json();
-        const candidate = data.candidates && data.candidates[0];
-        if (candidate && candidate.content && candidate.content.parts) {
-          if (modelName !== this.model) {
-            console.log(`✅ Mandi AI responded via fallback model: ${modelName}`);
+          if (!response.ok) {
+            const errText = await response.text();
+            lastError = new Error(`Gemini API Error (${response.status}): ${errText}`);
+            if (response.status === 404 || response.status === 429 || response.status === 503) {
+              console.warn(`Gemini model ${modelName} unavailable (${response.status}). Trying fallback...`);
+              break;
+            }
+            throw lastError;
           }
-          return candidate.content.parts.map(p => p.text).join('\n');
-        }
 
-        throw new Error('Empty response from Gemini API');
+          const data = await response.json();
+          const candidate = data.candidates && data.candidates[0];
+          if (candidate && candidate.content && candidate.content.parts) {
+            const textParts = candidate.content.parts
+              .filter(p => !p.thought && p.text)
+              .map(p => p.text);
+            if (textParts.length > 0) {
+              if (modelName !== this.model) {
+                console.log(`Mandi AI responded via fallback model: ${modelName}`);
+              }
+              return textParts.join('\n');
+            }
+          }
+
+          lastError = new Error('Empty response from Gemini API');
+          break;
+        }
       }
-    }
 
-    throw new Error('Gemini API unavailable after retries on all models.');
+      throw lastError || new Error('Gemini API unavailable after retries on all models.');
+    } catch (err) {
+      if (controller.signal.aborted) {
+        throw new Error('Gemini request timed out after 22 seconds.');
+      }
+      throw err;
+    } finally {
+      clearTimeout(timeout);
+    }
   }
 
   async getAdvisory({ commodity, market, state, currentPrice, forecastPrice, expectedChange, horizon = 7, action = 'WAIT', language = 'English' }) {
@@ -168,41 +184,167 @@ Keep the tone encouraging, professional, and directly useful for farmers.`;
     }
   }
 
-  async chat({ message, context = {}, language = 'English' }) {
-    let langInstruction = '';
+  async getCommodityComparison(commodity) {
+    if (!commodity) return null;
+    try {
+      await dataService.ensureLoaded();
+      return dataService.getMarketComparison(commodity);
+    } catch (err) {
+      console.warn('Unable to load market comparison for chat context:', err.message);
+      return null;
+    }
+  }
+
+  buildChatFallback({ message = '', context = {}, comparison = null, isQuotaError = false }) {
+    const q = String(message || '').toLowerCase();
+    const commodity = context.commodity || 'selected crop';
+    const market = context.market || 'selected mandi';
+    const currentPrice = Number(context.currentPrice);
+    const forecastPrice = Number(context.forecastPrice);
+    const hasPrices = Number.isFinite(currentPrice) && Number.isFinite(forecastPrice) && currentPrice > 0;
+    const diff = hasPrices ? forecastPrice - currentPrice : 0;
+    const pct = hasPrices ? ((diff / currentPrice) * 100).toFixed(1) : context.expectedChange;
+
+    const prefix = isQuotaError
+      ? 'Live AI quota reached; using local market data. '
+      : '';
+
+    const otherMarkets = (comparison?.markets || []).filter(
+      m => m.market && m.market.toLowerCase() !== market.toLowerCase()
+    );
+    const sameStateMarkets = context.state
+      ? otherMarkets.filter(m => m.state && m.state.toLowerCase() === String(context.state).toLowerCase())
+      : [];
+    const rankedAlternatives = sameStateMarkets.length > 0 ? sameStateMarkets : otherMarkets;
+    const topAlt = rankedAlternatives[0];
+    const secondAlt = rankedAlternatives[1];
+
+    // 1. Storage / preservation / quality question (check before generic words like "best")
+    if (/\b(stor\w*|cold|shelf|spoil\w*|fresh|grade|keep|moisture)\b|स्टोर|भंडार|నిల్వ|சேமி|સ્ટોર|साठव/.test(q)) {
+      const isPerishable = /tomato|onion|potato|banana|cauliflower|brinjal|cabbage|okra|chilli|vegetable|fruit/i.test(commodity);
+      return isPerishable
+        ? `${prefix}For ${commodity}, sort out bruised or over-ripe pieces before transport, pack in ventilated crates/leno bags, keep out of direct sun, and avoid stacking too high so you can hold cleanly toward ₹${context.forecastPrice || 'target'}/quintal.`
+        : `${prefix}For ${commodity}, dry the produce to safe moisture levels, clean out debris, use dry elevated pallets away from damp walls, and monitor pest activity before selling at ${market}.`;
+    }
+
+    // 2. Mandi comparison / best market question
+    if (/\b(mandi|market|where|better|compare|arbitrage)\b|which.*best|मंडी|మండి|சந்தை|મંડી/.test(q)) {
+      if (topAlt) {
+        const spread = hasPrices ? topAlt.current_price - currentPrice : null;
+        const altSummary = secondAlt
+          ? `${topAlt.market} (${topAlt.state}) at ₹${topAlt.current_price}/quintal and ${secondAlt.market} (${secondAlt.state}) at ₹${secondAlt.current_price}/quintal`
+          : `${topAlt.market} (${topAlt.state}) at ₹${topAlt.current_price}/quintal`;
+        if (spread !== null && spread > 0) {
+          return `${prefix}For ${commodity}, ${altSummary} currently quote higher than ${market} (₹${currentPrice}/quintal) — up to +₹${spread.toFixed(0)}/quintal gross spread. Check transport cost per quintal before moving stock.`;
+        }
+        return `${prefix}${market} (₹${currentPrice || context.currentPrice}/quintal) is already competitive compared with ${altSummary} (all-mandi avg ₹${comparison.average_price}/quintal). Selling locally saves freight.`;
+      }
+      return `${prefix}Compare ${market} (₹${context.currentPrice || 'N/A'}/quintal) against nearby mandis in the Market Comparison tab and verify net realization after transport costs.`;
+    }
+
+    // 3. Sell vs Hold timing question
+    if (/\b(sell|hold|wait|now|when|timing)\b|बेच|रुक|అమ్మా|ఆగా|விற்க|વેચ|थांबा/.test(q)) {
+      if (hasPrices) {
+        if (Number(pct) >= 3) {
+          return `${prefix}For ${commodity} in ${market}, the 7-day forecast (₹${forecastPrice}/quintal) is +${pct}% above today's ₹${currentPrice}/quintal. Consider holding if storage quality is good, or sell 30–40% now and hold the rest for the target.`;
+        }
+        if (Number(pct) <= -3) {
+          return `${prefix}For ${commodity} in ${market}, the 7-day forecast (₹${forecastPrice}/quintal) points ${pct}% below today's ₹${currentPrice}/quintal. Selling the bulk of ready stock promptly helps lock in today's stronger rate.`;
+        }
+        return `${prefix}For ${commodity} in ${market}, the 7-day target (₹${forecastPrice}/quintal) is only ${Number(pct) >= 0 ? '+' : ''}${pct}% from today's ₹${currentPrice}/quintal. Sell perishable/grade-A lots in 2–3 batches rather than waiting for a small gain.`;
+      }
+      return `${prefix}For ${commodity} in ${market}, balance immediate cash needs and crop shelf life against the ₹${context.forecastPrice}/quintal target by selling in phased batches.`;
+    }
+
+    // 4. Price / forecast / trend question
+    if (/\b(price|rate|forecast|target|trend|cost)\b|भाव|कीमत|ధర|விலை|ભાવ/.test(q)) {
+      const avgNote = comparison?.average_price ? ` Across ${comparison.total_markets_compared} tracked mandis, the average is ₹${comparison.average_price}/quintal.` : '';
+      return `${prefix}${commodity} in ${market} is currently at ₹${context.currentPrice || 'N/A'}/quintal with a 7-day forecast of ₹${context.forecastPrice || 'N/A'}/quintal (${hasPrices && Number(pct) >= 0 ? '+' : ''}${pct ?? '0'}%).${avgNote}`;
+    }
+
+    // 5. General fallback referencing the user's question
+    const highestNote = topAlt ? ` Top alternative mandi: ${topAlt.market} at ₹${topAlt.current_price}/quintal.` : '';
+    return `${prefix}Regarding "${message.trim()}" for ${commodity} in ${market}: modal price is ₹${context.currentPrice || 'N/A'}/quintal vs 7-day target ₹${context.forecastPrice || 'N/A'}/quintal.${highestNote} Ask about selling timing, better mandis, or storage for specific guidance.`;
+  }
+
+  async chat({ message, context = {}, language = 'English', history = [] }) {
+    if (!message || !String(message).trim()) {
+      return {
+        status: 'error',
+        reply: 'Please enter a question for Mandi AI.',
+        language
+      };
+    }
+
+    const commodity = context.commodity || 'Tomato';
+    const market = context.market || 'Rajkot(Veg.Sub Yard)';
+    const currentPrice = context.currentPrice || '2000';
+    const forecastPrice = context.forecastPrice || '2800';
+    const horizon = context.horizon || 7;
+    const expectedChange = context.expectedChange ?? '';
+    const action = context.action || '';
+
+    const comparison = await this.getCommodityComparison(commodity);
+    const allMarkets = comparison?.markets || [];
+    const sameStateMandis = context.state
+      ? allMarkets
+          .filter(m => m.state && m.state.toLowerCase() === String(context.state).toLowerCase())
+          .slice(0, 4)
+      : [];
+    const topMandisText = allMarkets
+      .slice(0, 5)
+      .map(m => `${m.market} (${m.state}): ₹${m.current_price}/quintal [${m.trend}]`)
+      .join('; ');
+    const sameStateMandisText = sameStateMandis
+      .map(m => `${m.market} (${m.district || m.state}): ₹${m.current_price}/quintal [${m.trend}]`)
+      .join('; ');
+
+    let langInstruction = 'Reply in clear, concise English.';
     if (language && language !== 'English') {
       langInstruction = `Always reply in fluent ${language} script with simple agricultural language for Indian farmers.`;
     }
 
     const systemPrompt = `You are "Mandi AI", an intelligent agricultural market copilot for AgriPrice Tracker.
-You help Indian farmers, agri-traders, and market aggregators make data-backed buying, selling, and holding decisions across 1,600+ Indian APMC mandis.
+You help Indian farmers, agri-traders, and market aggregators make data-backed buying, selling, and holding decisions across Indian APMC mandis.
 Current active user context:
-- Selected Commodity: ${context.commodity || 'Tomato'}
-- Selected Mandi: ${context.market || 'Adilabad(Rythu Bazar)'}
-- Current Modal Price: ₹${context.currentPrice || '2000'}/quintal
-- 7-Day Target: ₹${context.forecastPrice || '2800'}/quintal
-${langInstruction}
-Provide concise, courteous, and actionable insights in INR (₹/quintal or ₹/kg).`;
+- Selected Commodity: ${commodity}
+- Selected Mandi: ${market}${context.state ? ` (${context.state})` : ''}
+- Current Modal Price: ₹${currentPrice}/quintal
+- ${horizon}-Day Target: ₹${forecastPrice}/quintal${expectedChange !== '' ? ` (${Number(expectedChange) >= 0 ? '+' : ''}${expectedChange}%)` : ''}
+${action ? `- Model Recommendation: ${action}` : ''}
+${sameStateMandisText ? `- Top Mandis in ${context.state} for ${commodity}: ${sameStateMandisText}` : ''}
+${topMandisText ? `- Top National Mandis for ${commodity}: ${topMandisText}` : ''}
+${comparison?.average_price ? `- All-Mandi Average Price: ₹${comparison.average_price}/quintal` : ''}
+
+Instructions:
+- Directly answer the user's specific question (do NOT repeat generic boilerplate).
+- If they ask which mandi is better, compare ${market} against the higher-paying comparison mandis above and remind them to factor in transport cost.
+- If they ask whether to sell now or wait, weigh the current vs ${horizon}-day target price, percentage upside/downside, and crop perishability.
+- If they ask about storage, give practical crop-specific post-harvest storage and grading advice.
+- Keep responses concise (2-5 sentences or short bullets), actionable, and use INR (₹/quintal or ₹/kg).
+- ${langInstruction}`;
 
     try {
-      const reply = await this.callGemini(message, systemPrompt);
+      const reply = await this.callGemini(message, systemPrompt, 2, history);
       return {
         status: 'success',
         reply,
+        model: this.model,
         language,
         timestamp: new Date().toISOString()
       };
     } catch (err) {
       console.error('Gemini chat error:', err.message);
       const isQuotaError = err.message.includes('429') || err.message.includes('quota') || err.message.includes('RESOURCE_EXHAUSTED');
-      const commodity = context.commodity || 'selected crop';
-      const market = context.market || 'selected mandi';
-      const currentPrice = context.currentPrice || 'the current modal price';
-      const forecastPrice = context.forecastPrice || 'the forecast target';
 
       return {
         status: 'fallback',
-        reply: `For ${commodity} in ${market}, review the current modal price of ₹${currentPrice}/quintal against the forecast target of ₹${forecastPrice}/quintal, then use phased selling and monitor local market arrivals.`
+        reply: this.buildChatFallback({
+          message,
+          context: { ...context, commodity, market, currentPrice, forecastPrice },
+          comparison,
+          isQuotaError
+        })
       };
     }
   }

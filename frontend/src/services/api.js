@@ -233,13 +233,16 @@ export async function fetchGeminiAdvisory({ commodity, market, state, currentPri
   }
 }
 
-export async function sendGeminiChat({ message, context, language = 'English' }) {
+export async function sendGeminiChat({ message, context, language = 'English', history = [] }) {
   try {
     const res = await fetch(`${API_BASE}/gemini/chat`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message, context, language })
+      body: JSON.stringify({ message, context, language, history })
     });
+    if (!res.ok) {
+      throw new Error(`Chat request failed with status ${res.status}.`);
+    }
     return await res.json();
   } catch (err) {
     console.error('sendGeminiChat error:', err);

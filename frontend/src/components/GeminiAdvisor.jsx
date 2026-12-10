@@ -248,14 +248,16 @@ export default function GeminiAdvisor({
     e.preventDefault();
     if (!inputMsg.trim() || sendingChat) return;
     const userText = inputMsg.trim();
+    const recentHistory = chatMessages.slice(1).slice(-6);
     setInputMsg('');
     setChatMessages(prev => [...prev, { sender: 'user', text: userText }]);
     setSendingChat(true);
     try {
       const res = await sendGeminiChat({
         message: userText,
-        context: { commodity, market, currentPrice, forecastPrice, expectedChange },
-        language: selectedLanguage
+        context: { commodity, market, state, currentPrice, forecastPrice, expectedChange, horizon, action },
+        language: selectedLanguage,
+        history: recentHistory
       });
       setChatMessages(prev => [...prev, { sender: 'ai', text: res.reply || 'Analysis completed.' }]);
     } catch {
